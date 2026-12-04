@@ -310,13 +310,6 @@
     white-space: nowrap;
   }
 
-  .loading-box {
-    color: var(--text-muted);
-    text-align: center;
-    padding: 44px 16px;
-    font-size: 0.9rem;
-  }
-
   .floating-actions {
     position: fixed; bottom: 16px; right: 16px; z-index: 50;
     display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end;
@@ -438,7 +431,7 @@
 
 <div class="promo-banner-container" id="promoContainer"></div>
 
-<main id="menuContainer"><div class="loading-box">⏳ Загружаем актуальное меню...</div></main>
+<main id="menuContainer"></main>
 
 <div class="floating-actions">
   <button class="action-btn-fab notranslate" onclick="openBookingModal()">📅 Забронировать</button>
@@ -664,9 +657,7 @@ function safeStorageSet(key, value) {
       localStorage.removeItem('moka_promo');
       localStorage.removeItem('moka_features');
       localStorage.setItem(key, value);
-    } catch (err2) {
-      console.error(err2);
-    }
+    } catch (err2) {}
   }
 }
 
@@ -679,7 +670,7 @@ function safeStorageGet(key) {
 }
 
 function createSnow() {
-  const snowflakesCount = 30;
+  const snowflakesCount = 24;
   for (let i = 0; i < snowflakesCount; i++) {
     const flake = document.createElement('div');
     flake.classList.add('snowflake');
@@ -955,14 +946,14 @@ const DEFAULT_MENU = [
   { id: 324, category: 'Расходники', name: 'Крафт пакет', price: 50, desc: 'Фирменный крафт пакет', weight: '1 шт', img: P(4109234) }
 ];
 
-let DEFAULT_PROMOS = [
+const DEFAULT_PROMOS = [
   { id: 1, title: "🎄 Новогодний бонус в MOKA", desc: "При заказе зимнего глинтвейна имбирный пряник в подарок!", img: P(4342445) },
   { id: 2, title: "☕️ Счастливые часы кофе", desc: "С 09:00 до 12:00 скидка 20% на все виды капучино и раф.", img: P(302899) }
 ];
 
-let menuData = [];
-let promoData = [];
-let featuresData = [];
+let menuData = DEFAULT_MENU.slice();
+let promoData = DEFAULT_PROMOS.slice();
+let featuresData = DEFAULT_FEATURES.slice();
 
 let cart = [];
 let activeCat = 'Все';
@@ -988,78 +979,97 @@ function saveLightweightMetaCache(keyName, items) {
   safeStorageSet(keyName, JSON.stringify(lightItems));
 }
 
-async function seedMenuItemsIndividually(items) {
-  const itemsCol = getMenuItemsCollection();
-  const chunkSize = 200;
-  for (let i = 0; i < items.length; i += chunkSize) {
-    const batch = db.batch();
-    const slice = items.slice(i, i + chunkSize);
-    slice.forEach((item, idx) => {
-      const normalized = { ...item, orderIndex: item.orderIndex ?? (i + idx) };
-      batch.set(itemsCol.doc(String(normalized.id)), normalized);
-    });
-    await batch.commit();
+function loadCachedInitialData() {
+  const cachedMenu = safeStorageGet('moka_menu');
+  const cachedPromo = safeStorageGet('moka_promo');
+  const cachedFeatures = safeStorageGet('moka_features');
+
+  if (cachedMenu) {
+    try {
+      const parsed = JSON.parse(cachedMenu);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        menuData = parsed.map(item => {
+          const fallback = DEFAULT_MENU.find(d => d.id == item.id);
+          return { ...item, img: item.img || (fallback ? fallback.img : P(302899)) };
+        });
+      }
+    } catch (e) {}
   }
+
+  if (cachedPromo) {
+    try {
+      const parsed = JSON.parse(cachedPromo);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        promoData = parsed.map((item, idx) => ({
+          ...item,
+          img: item.img || (DEFAULT_PROMOS[idx] ? DEFAULT_PROMOS[idx].img : P(302899))
+        }));
+      }
+    } catch (e) {}
+  }
+
+  if (cachedFeatures) {
+    try {
+      const parsed = JSON.parse(cachedFeatures);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        featuresData = parsed.map((item, idx) => ({
+          ...item,
+          img: item.img || (DEFAULT_FEATURES[idx] ? DEFAULT_FEATURES[idx].img : P(1571458))
+        }));
+      }
+    } catch (e) {}
+  }
+}
+
+function withTimeout(promise, ms = 2500) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))
+  ]);
 }
 
 async function syncAllDataFromCloud() {
   try {
     const storeRef = db.collection('moka_store');
-    const itemsCol = getMenuItemsCollection();
-    const [menuItemsSnap, legacyMenuDoc, promoDoc, featuresDoc] = await Promise.all([
-      itemsCol.get(),
-      storeRef.doc('menu').get(),
+    const [menuItemsSnap, promoDoc, featuresDoc] = await withTimeout(Promise.all([
+      getMenuItemsCollection().get(),
       storeRef.doc('promo').get(),
       storeRef.doc('features').get()
-    ]);
+    ]), 2800);
+
+    let changed = false;
 
     if (!menuItemsSnap.empty) {
       menuData = menuItemsSnap.docs
         .map(doc => doc.data())
         .sort((a, b) => (a.orderIndex ?? a.id) - (b.orderIndex ?? b.id));
       saveLightweightMetaCache('moka_menu', menuData);
-    } else {
-      const sourceItems = (legacyMenuDoc.exists && Array.isArray(legacyMenuDoc.data().items))
-        ? legacyMenuDoc.data().items
-        : DEFAULT_MENU;
-      menuData = sourceItems.map((item, idx) => ({ ...item, orderIndex: idx }));
-      saveLightweightMetaCache('moka_menu', menuData);
-      await seedMenuItemsIndividually(menuData);
+      changed = true;
     }
 
-    if (promoDoc.exists && Array.isArray(promoDoc.data().items)) {
+    if (promoDoc.exists && Array.isArray(promoDoc.data().items) && promoDoc.data().items.length > 0) {
       promoData = promoDoc.data().items;
       saveLightweightMetaCache('moka_promo', promoData);
-    } else {
-      promoData = DEFAULT_PROMOS;
-      await storeRef.doc('promo').set({ items: DEFAULT_PROMOS });
+      changed = true;
     }
 
-    if (featuresDoc.exists && Array.isArray(featuresDoc.data().items)) {
+    if (featuresDoc.exists && Array.isArray(featuresDoc.data().items) && featuresDoc.data().items.length > 0) {
       featuresData = featuresDoc.data().items;
       saveLightweightMetaCache('moka_features', featuresData);
-    } else {
-      featuresData = DEFAULT_FEATURES;
-      await storeRef.doc('features').set({ items: DEFAULT_FEATURES });
+      changed = true;
     }
 
-    if (!menuData.some(i => i.category === activeCat) && activeCat !== 'Все') {
-      activeCat = 'Все';
+    if (changed) {
+      if (!menuData.some(i => i.category === activeCat) && activeCat !== 'Все') {
+        activeCat = 'Все';
+      }
+      renderPromos();
+      renderCategories();
+      renderMenu();
+      renderAdminLists();
     }
-
-    renderPromos();
-    renderCategories();
-    renderMenu();
-    renderAdminLists();
   } catch (err) {
-    console.error(err);
-    menuData = DEFAULT_MENU;
-    promoData = DEFAULT_PROMOS;
-    featuresData = DEFAULT_FEATURES;
-    renderPromos();
-    renderCategories();
-    renderMenu();
-    renderAdminLists();
+    // Быстрый fallback: оставляем уже отрисованные данные без ожидания
   }
 }
 
@@ -1644,6 +1654,12 @@ document.getElementById('searchInput').oninput = (e) => { search = e.target.valu
 function googleTranslateElementInit() {
   new google.translate.TranslateElement({ pageLanguage: 'ru', autoDisplay: false }, 'google_translate_element');
 }
+
+loadCachedInitialData();
+renderPromos();
+renderCategories();
+renderMenu();
+renderAdminLists();
 
 createSnow();
 checkWorkStatus();
